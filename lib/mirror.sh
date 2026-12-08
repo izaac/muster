@@ -178,7 +178,11 @@ mirror_chart_images() {
   local repo="${RANCHER_REPO:-}" ver="${RANCHER_CHART_VERSION:-}"
   [ -n "$repo" ] && [ -n "$ver" ] || return 0
   command -v helm >/dev/null 2>&1 || return 0
-  helm template rancher "${repo}/rancher" --version "$ver" 2>/dev/null \
+  # Render with the assets image the install will use, or the mirror would carry
+  # the chart's own pin while the server asks for the resolved dev tag.
+  helm_assets_ensure
+  helm_assets_set_args
+  helm template rancher "${repo}/rancher" --version "$ver" ${RANCHER_ASSETS_SET_ARGS[@]+"${RANCHER_ASSETS_SET_ARGS[@]}"} 2>/dev/null \
     | grep -oE 'image: *"?[^"]+' | sed 's/image: *"*//' | sort -u
 }
 
@@ -436,6 +440,7 @@ mirror_run() {
     log_info "filling gaps from the running cluster"
   else
     helm_resolve_version
+    helm_assets_ensure
     plan="$(mirror_plan)"
   fi
   total="$(printf '%s\n' "$plan" | wc -l | tr -d ' ')"

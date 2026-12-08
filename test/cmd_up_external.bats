@@ -67,3 +67,25 @@ _run_cmd_up() {
   ! grep -q '^down' "$MARK"
   ! grep -q '^after-fail$' "$MARK"
 }
+
+@test "--external-hostname starts no quick tunnel and hands the host to the driver" {
+  run_status=0
+  bash -c '
+    . ./muster help --external-hostname https://rancher.example.com/ >/dev/null 2>&1
+    branches_apply_k3s_image() { :; }
+    log_info() { :; }
+    tunnel_up() { printf "up\n" >>"$MARK"; printf "https://mock.trycloudflare.com"; }
+    tunnel_down() { printf "down\n" >>"$MARK"; }
+    ensure_cloudflared() { printf "cloudflared\n" >>"$MARK"; }
+    driver_up() {
+      printf "host=%s\n" "${EXTERNAL_HOSTNAME:-}" >>"$MARK"
+      false
+    }
+    ( cmd_up )
+  ' || run_status=$?
+  [ "$run_status" -eq 1 ]
+  grep -q '^host=rancher.example.com$' "$MARK"
+  ! grep -q '^up$' "$MARK"
+  ! grep -q '^cloudflared$' "$MARK"
+  ! grep -q '^down' "$MARK"
+}

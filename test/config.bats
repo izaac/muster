@@ -230,3 +230,21 @@ EOF
     [[ "$output" == *"--servers must be a positive integer (got '$n')"* ]]
   done
 }
+
+@test "--external-hostname implies external and records the host" {
+  run "$MUSTER" show --external-hostname rancher.example.com
+  [ "$status" -eq 0 ]
+  [ "$(field external "$output")" = "true" ]
+  [ "$(field external_hostname "$output")" = "rancher.example.com" ]
+}
+
+@test "--external-hostname strips a scheme and trailing slash" {
+  run "$MUSTER" show --external-hostname https://rancher.example.com/
+  [ "$status" -eq 0 ]
+  [ "$(field external_hostname "$output")" = "rancher.example.com" ]
+}
+
+@test "external_hostname is <none> by default" {
+  run "$MUSTER" show
+  [ "$(field external_hostname "$output")" = "<none>" ]
+}

@@ -9,11 +9,11 @@ _muster() {
   prev="${COMP_WORDS[COMP_CWORD - 1]}"
 
   local commands="up build-ui wait tunnel warmup import mirror down env show version help"
-  local flags="--provider --instance --external --version --repo --channel-source \
+  local flags="--provider --instance --external --external-hostname --version --repo --channel-source \
     --password --image-tag --out --registry --airgap --insecure-registry \
     --mirror-all --mirror-extension --k3k-version --k3s-versions --from-cluster \
     --import-instance --management-instance --dashboard-src --dashboard-dist \
-    --dashboard-branch --ui-offline --replicas --servers --node-bin --kubeconfig --rancher-host --config --dry-run \
+    --dashboard-branch --ui-offline --assets-tag --replicas --servers --node-bin --kubeconfig --rancher-host --config --dry-run \
     --prefer-staging --help"
 
   case "$prev" in

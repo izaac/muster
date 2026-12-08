@@ -42,6 +42,13 @@ plan_report() {
   plan_row provider "$PROVIDER"
   plan_row instance "$INSTANCE"
   plan_row external "$EXTERNAL"
+  if is_true "${EXTERNAL:-}"; then
+    if [ -n "${EXTERNAL_HOSTNAME:-}" ]; then
+      plan_row "server url" "https://${EXTERNAL_HOSTNAME}  (given hostname; no quick tunnel)"
+    else
+      plan_row "server url" "quick tunnel  (cloudflared; hostname assigned at run time)"
+    fi
+  fi
   if [ "${RANCHER_REPLICAS:-1}" -gt 1 ] || [ "${K3D_SERVERS:-1}" -gt 1 ]; then
     plan_row topology "replicas ${RANCHER_REPLICAS:-1}  (servers: ${K3D_SERVERS:-1})"
   fi
@@ -59,6 +66,12 @@ plan_report() {
     plan_row image "${image}:${tag}  (from chart appVersion)"
   else
     plan_row image "${image}:${tag}"
+  fi
+  helm_assets_ensure
+  if [ -n "${RANCHER_ASSETS_TAG:-}" ]; then
+    plan_row "assets tag" "${RANCHER_ASSETS_REPO}:${RANCHER_ASSETS_TAG}"
+    [ -n "${RANCHER_ASSETS_COMMIT:-}" ] \
+      && plan_row "assets charts" "${RANCHER_ASSETS_BRANCH} ${RANCHER_ASSETS_COMMIT:0:10}"
   fi
   # Which branch the UI has to come from is not implied by the tag once a head
   # build belongs to a minor with no release: 2.16.0-<sha>-head is built on

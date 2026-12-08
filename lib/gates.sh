@@ -169,6 +169,50 @@ gates_verify_deployed_build() {
   log_info "deployed build type ${got} matches ${CHANNEL_SOURCE:-fixed}/${RANCHER_REPO:-}"
 }
 
+# gates_verify_head_charts <kc> - for a head build, wait for the rancher-charts
+# ClusterRepo to carry the seed that was pinned at install, before anything waits
+# on a chart that only the newest dev branch carries (rancher-turtles, hence
+# capi-webhook-service).
+#
+# The server seeds its catalog from the assets image and refreshes from its charts
+# branch on its own schedule, so by now status.commit is either the pinned commit
+# or a later one the server fetched itself. Both are accepted: the live branch
+# head is the pinned commit moved forward. Both commits are logged, so a run that
+# drifted says so. The repo is never forced to refresh, which would make the pin
+# meaningless. A repo that is on neither commit when the timeout ends is fatal,
+# because everything after it would only time out less clearly. A run with no
+# pinned seed (an explicit --assets-tag, or none) has nothing to verify.
+gates_verify_head_charts() {
+  local kc="${1:?kubeconfig required}" got live waited=0
+  local pinned="${RANCHER_ASSETS_COMMIT:-}" branch="${RANCHER_ASSETS_BRANCH:-}"
+  local timeout="${MUSTER_CHARTS_REFRESH_TIMEOUT:-300}" interval="${MUSTER_CHARTS_REFRESH_INTERVAL:-10}"
+  is_head_tag "${RANCHER_IMAGE_TAG_RESOLVED:-}" || return 0
+  is_true "${RANCHER_IMAGE_TAG_FROM_CHART:-}" && return 0
+  [ -n "$pinned" ] || return 0
+
+  log_info "charts: waiting for rancher-charts at the pinned seed ${pinned:0:10} (${RANCHER_ASSETS_TAG:-?}) or the live ${branch} head"
+  while :; do
+    got="$(kubectl --kubeconfig "$kc" get clusterrepo.catalog.cattle.io rancher-charts \
+      -o jsonpath='{.status.commit}' 2>/dev/null || true)"
+    if commit_matches "$got" "$pinned"; then
+      live="$(charts_branch_head "$branch" || true)"
+      log_ok "charts: rancher-charts at the pinned seed ${got:0:10} (live ${branch} head ${live:0:10})"
+      return 0
+    fi
+    if [ -n "$got" ]; then
+      live="$(charts_branch_head "$branch" || true)"
+      if commit_matches "$got" "$live"; then
+        log_ok "charts: rancher-charts moved on to the live ${branch} head ${got:0:10} (pinned seed was ${pinned:0:10})"
+        return 0
+      fi
+    fi
+    [ "$waited" -ge "$timeout" ] && break
+    sleep "$interval"
+    waited=$((waited + interval))
+  done
+  die "rancher-charts stayed at '${got:-none}' for ${timeout}s; the pinned seed is ${pinned} and the live ${branch} head is ${live:-unreadable}. The chart catalog is not the one that was chosen, so rancher-turtles and capi-webhook-service may not appear"
+}
+
 # gates_wait - block until Rancher is serving and its controllers are ready.
 #
 # A driver that ships Rancher itself (e.g. docker standalone, where the
@@ -228,6 +272,7 @@ gates_wait() {
 
     # head (>=2.15, Turtles) deploys CAPI into cattle-capi-system; older lines used
     # cattle-provisioning-capi-system. Accept either.
+    gates_verify_head_charts "$kc"
     log_info "waiting: capi-webhook-service exists"
     retry 90 10 "capi-webhook-service" -- \
       sh -c "kubectl --kubeconfig '$kc' -n cattle-capi-system get service capi-webhook-service 2>/dev/null \

@@ -66,6 +66,15 @@ is_true() {
   esac
 }
 
+# is_head_tag <image_tag> - true for a rolling head image tag: head, v2.16-head.
+# A pinned release (2.16.0, v2.16.1-rc1) is not one.
+is_head_tag() {
+  case "${1:-}" in
+    head | *-head) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 # --- command guards ----------------------------------------------------------
 
 # require_cmd <name> [hint] - die with a clear message if a binary is absent.

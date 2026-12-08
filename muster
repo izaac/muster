@@ -51,6 +51,11 @@ Flags:
   --provider <k3d|existing|docker>  Substrate driver (default: k3d).
   --instance <name>                 Instance id (default: e2e).
   --external                        Expose Rancher via a public tunnel.
+  --external-hostname <host>        Expose Rancher at a public hostname you
+                                    already route to it (a named tunnel, a
+                                    stable domain). Implies --external, starts
+                                    no quick tunnel, and uses https://<host> as
+                                    the server URL.
   --repo <channel>                  Rancher channel (default: rancher-com-alpha):
                                     rancher-prime|rancher-prime-ga|rancher-latest|
                                     rancher-alpha|rancher-community|rancher-com-rc|
@@ -153,6 +158,14 @@ Flags:
                                     built with and flip to false when a head
                                     image pins a released UI, so the CDN's
                                     branch UI is served instead.
+  --assets-tag <tag|none>           rancher-assets image tag the chart seeds its
+                                    system charts from (2.16+). A head build picks
+                                    the newest vX.Y-<time>-dev tag built from the
+                                    image's charts branch whose index lists the
+                                    rancher-turtles version in the rancher
+                                    build.yaml, and stops when none does. A tag
+                                    here bypasses that check; none keeps the
+                                    chart's own. Release installs never change it.
   --node-bin <dir>                  Node bin dir to use for build-ui (escape hatch);
                                     default auto-selects Node from the branch.
   --kubeconfig <path>               Kubeconfig for the target cluster (existing
@@ -177,6 +190,7 @@ USAGE
 PROVIDER="${PROVIDER:-k3d}"
 INSTANCE="${INSTANCE:-e2e}"
 EXTERNAL="${EXTERNAL:-false}"
+EXTERNAL_HOSTNAME="${EXTERNAL_HOSTNAME:-}"
 RANCHER_REPO="${RANCHER_REPO:-rancher-com-alpha}"
 CHANNEL_SOURCE="${CHANNEL_SOURCE:-fixed}"
 RANCHER_IMAGE_TAG="${RANCHER_IMAGE_TAG:-head}"
@@ -201,6 +215,7 @@ DASHBOARD_SRC="${DASHBOARD_SRC:-}"
 DASHBOARD_DIST="${DASHBOARD_DIST:-}"
 DASHBOARD_BRANCH="${DASHBOARD_BRANCH:-}"
 MUSTER_UI_OFFLINE="${MUSTER_UI_OFFLINE:-}"
+MUSTER_ASSETS_TAG="${MUSTER_ASSETS_TAG:-}"
 NODE_BIN="${NODE_BIN:-}"
 KUBECONFIG="${KUBECONFIG:-}"
 RANCHER_HOST="${RANCHER_HOST:-}"
@@ -238,6 +253,13 @@ while [ $# -gt 0 ]; do
     --external)
       EXTERNAL="true"
       shift
+      ;;
+    --external-hostname)
+      EXTERNAL_HOSTNAME="${2:?--external-hostname needs a value}"
+      EXTERNAL_HOSTNAME="${EXTERNAL_HOSTNAME#https://}"
+      EXTERNAL_HOSTNAME="${EXTERNAL_HOSTNAME%/}"
+      EXTERNAL="true"
+      shift 2
       ;;
     --version)
       RANCHER_IMAGE_TAG="${2:?--version needs a value}"
@@ -333,6 +355,10 @@ while [ $# -gt 0 ]; do
       MUSTER_UI_OFFLINE="${2:?--ui-offline needs a value}"
       shift 2
       ;;
+    --assets-tag)
+      MUSTER_ASSETS_TAG="${2:?--assets-tag needs a value}"
+      shift 2
+      ;;
     --dashboard-branch)
       DASHBOARD_BRANCH="${2:?--dashboard-branch needs a value}"
       shift 2
@@ -390,13 +416,13 @@ esac
 [[ "$K3D_SERVERS" =~ ^[1-9][0-9]*$ ]] \
   || die "--servers must be a positive integer (got '$K3D_SERVERS')"
 
-export INSTANCE EXTERNAL RANCHER_REPO RANCHER_IMAGE_TAG OUT RANCHER_PASSWORD
+export INSTANCE EXTERNAL EXTERNAL_HOSTNAME RANCHER_REPO RANCHER_IMAGE_TAG OUT RANCHER_PASSWORD
 export RANCHER_IMAGE_TAG_OVERRIDE CHANNEL_SOURCE RANCHER_REPLICAS K3D_SERVERS
 export PREFER_STAGING DRY_RUN
 export MIRROR_REGISTRY MIRROR_ALL MIRROR_EXTENSION MIRROR_INSECURE MIRROR_K3K_TAG AIRGAP
 export MIRROR_FROM_CLUSTER MIRROR_K3S_VERSIONS
 export IMPORT_INSTANCE MANAGEMENT_INSTANCE
-export DASHBOARD_SRC DASHBOARD_DIST DASHBOARD_BRANCH MUSTER_UI_OFFLINE NODE_BIN KUBECONFIG RANCHER_HOST
+export DASHBOARD_SRC DASHBOARD_DIST DASHBOARD_BRANCH MUSTER_UI_OFFLINE MUSTER_ASSETS_TAG NODE_BIN KUBECONFIG RANCHER_HOST
 
 load_core() {
   # shellcheck source=lib/download.sh
@@ -549,6 +575,7 @@ case "$CMD" in
 provider=$PROVIDER
 instance=$INSTANCE
 external=$EXTERNAL
+external_hostname=${EXTERNAL_HOSTNAME:-<none>}
 repo=$RANCHER_REPO$repo_note
 channel_source=$CHANNEL_SOURCE
 version=$RANCHER_IMAGE_TAG
@@ -605,7 +632,7 @@ EOF
   env)
     load_core
     . "$MUSTER_HOME/lib/tunnel.sh"
-    if is_true "${EXTERNAL:-}"; then
+    if is_true "${EXTERNAL:-}" && [ -z "${EXTERNAL_HOSTNAME:-}" ]; then
       t_url="$(tunnel_url)"
       [ -n "$t_url" ] && export EXTERNAL_HOSTNAME="${t_url#https://}"
     fi

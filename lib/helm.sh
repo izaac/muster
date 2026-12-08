@@ -1859,6 +1859,286 @@ helm_install_cert_manager() {
     deploy/cert-manager-webhook --timeout=180s
 }
 
+# --- assets image (2.16+ bundled system charts) ------------------------------
+# From 2.16 the rancher chart seeds the system charts out of a rancher-assets
+# image named by assetsImage.tag, and the chart pins that to a snapshot that can
+# be weeks behind dev-vX.Y. A head build then starts with a stale catalog (no
+# rancher-turtles rc, so capi-webhook-service never appears).
+#
+# The policy for a head build, with no fallback:
+#   - the charts branch is the one the image names (CATTLE_CHART_DEFAULT_BRANCH),
+#     dev-vX.Y when the image does not say; release-vX.Y plays no part;
+#   - the required rancher-turtles version is turtlesVersion from the rancher
+#     build.yaml for that build, matched exactly;
+#   - the seed is the newest vX.Y-<time>-dev rancher-assets tag built from that
+#     branch whose charts commit lists that turtles version in its index.yaml;
+#   - when no tag qualifies the install stops. The chart's own pin is never used
+#     for a head build, because it is exactly the stale seed this exists to avoid.
+# The chosen tag and commit are resolved once and used by plan, mirror and install.
+
+# helm_chart_assets_repo <repo> <chart_version> - the assetsImage.repository the
+# chart declares, on stdout; nothing when the chart has no assetsImage (pre-2.16)
+# or helm cannot read it.
+helm_chart_assets_repo() {
+  local repo="${1:?repo required}" ver="${2:?chart version required}"
+  command -v helm >/dev/null 2>&1 || return 0
+  helm show values "${repo}/rancher" --devel --version "$ver" 2>/dev/null \
+    | awk '
+        /^assetsImage:/ { inblk = 1; next }
+        inblk && /^[^ \t#]/ { inblk = 0 }
+        inblk && /^[ \t]+repository:/ {
+          v = $0; sub(/^[ \t]+repository:[ \t]*/, "", v); gsub(/["\047 \t\r]/, "", v)
+          print v; exit
+        }'
+}
+
+# helm_chart_assets_tag <repo> <chart_version> - the assetsImage.tag the chart
+# pins, on stdout; nothing when it cannot be read.
+helm_chart_assets_tag() {
+  local repo="${1:?repo required}" ver="${2:?chart version required}"
+  command -v helm >/dev/null 2>&1 || return 0
+  helm show values "${repo}/rancher" --devel --version "$ver" 2>/dev/null \
+    | awk '
+        /^assetsImage:/ { inblk = 1; next }
+        inblk && /^[^ \t#]/ { inblk = 0 }
+        inblk && /^[ \t]+tag:/ {
+          v = $0; sub(/^[ \t]+tag:[ \t]*/, "", v); gsub(/["\047 \t\r]/, "", v)
+          print v; exit
+        }'
+}
+
+# head_chart_line <image_tag> <chart_version> - the X.Y line whose dev branch a
+# head build's system charts come from, on stdout. The tag names it when it can
+# (v2.16-head); a bare head asks the image, then falls back to the chart.
+head_chart_line() {
+  local tag="${1:-}" cver="${2:-}" line=""
+  line="$(version_line_of "$tag")"
+  if [ -z "$line" ] && [ -n "${RANCHER_IMAGE:-}" ]; then
+    line="$(image_chart_line "$RANCHER_IMAGE" "$tag" 2>/dev/null || true)"
+  fi
+  [ -n "$line" ] || line="$(chart_release_line "$cver")"
+  printf '%s' "$line"
+}
+
+# commit_matches <a> <b> - true when two commit ids name the same commit; either
+# may be abbreviated.
+commit_matches() {
+  local a="${1:-}" b="${2:-}"
+  [ -n "$a" ] && [ -n "$b" ] || return 1
+  case "$a" in "$b"*) return 0 ;; esac
+  case "$b" in "$a"*) return 0 ;; esac
+  return 1
+}
+
+# assets_tags <image_ref> - every tag the registry lists, one per line; nothing
+# when skopeo is absent, fails, or prints something that is not a tag list.
+assets_tags() {
+  command -v skopeo >/dev/null 2>&1 || return 0
+  skopeo list-tags "docker://${1:?image required}" 2>/dev/null \
+    | sed -n 's/^[[:space:]]*"\(v[^"]*\)",\{0,1\}[[:space:]]*$/\1/p' || true
+}
+
+# charts_branch_head <branch> - the commit a branch of the upstream charts
+# repository points at, on stdout; nothing when it cannot be read. Only used to
+# report where the live branch is, never to choose a seed.
+charts_branch_head() {
+  command -v git >/dev/null 2>&1 || return 0
+  git ls-remote "${MUSTER_CHARTS_URL:-https://git.rancher.io/charts}" "refs/heads/${1:?branch required}" 2>/dev/null \
+    | awk 'NR == 1 { print $1 }'
+}
+
+# assets_build_yaml <image_tag> <line> - the rancher build.yaml of the branch a
+# head image is built from, on stdout. vX.Y-head comes from release/vX.Y, then
+# main; a bare head from main. Nothing when none can be read.
+assets_build_yaml() {
+  local tag="${1:-}" line="${2:-}" base="${MUSTER_RANCHER_RAW_URL:-https://raw.githubusercontent.com/rancher/rancher}" ref
+  command -v curl >/dev/null 2>&1 || return 0
+  local -a refs=(main)
+  case "$tag" in
+    v[0-9]*-head) [ -n "$line" ] && refs=("release/v${line}" main) ;;
+  esac
+  for ref in "${refs[@]}"; do
+    if curl -fsSL -m 30 "${base}/${ref}/build.yaml" 2>/dev/null; then
+      return 0
+    fi
+  done
+}
+
+# build_yaml_value <key> - one top-level scalar from a build.yaml on stdin; nothing
+# when absent.
+build_yaml_value() {
+  sed -n "s/^${1:?key required}:[[:space:]]*//p" | head -1 | tr -d "\"' \r"
+}
+
+# head_chart_branch <image> <tag> <line> <build_yaml_branch> - the charts branch a
+# head image takes its system charts from, on stdout: CATTLE_CHART_DEFAULT_BRANCH
+# in the image, else chartDefaultBranch of its build.yaml, else dev-v<line>.
+head_chart_branch() {
+  local b=""
+  if command -v image_env >/dev/null 2>&1; then
+    b="$(image_env "${1:?image required}" "${2:?tag required}" CATTLE_CHART_DEFAULT_BRANCH || true)"
+  fi
+  [ -n "$b" ] || b="${4:-}"
+  case "$b" in
+    *[!A-Za-z0-9._/-]*) b="" ;;
+  esac
+  [ -n "$b" ] || b="dev-v${3:?line required}"
+  printf '%s' "$b"
+}
+
+# assets_tag_labels <image_ref> <tag> - "<charts commit>|<charts branch>" a
+# rancher-assets tag was built from (labels io.rancher.charts.commit and
+# io.rancher.charts.branch), on stdout; either part may be empty.
+assets_tag_labels() {
+  local out c b
+  out="$(skopeo inspect "docker://${1:?image required}:${2:?tag required}" 2>/dev/null || true)"
+  c="$(printf '%s' "$out" | sed -n 's/.*"io\.rancher\.charts\.commit"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)"
+  b="$(printf '%s' "$out" | sed -n 's/.*"io\.rancher\.charts\.branch"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)"
+  printf '%s|%s' "$c" "$b"
+}
+
+# charts_index_lists <commit> <chart> <version> - true when index.yaml of the
+# upstream charts repository at <commit> lists <chart> at exactly <version>.
+charts_index_lists() {
+  local sha="${1:?commit required}" chart="${2:?chart required}" want="${3:?version required}"
+  command -v curl >/dev/null 2>&1 || return 1
+  curl -fsS -m 120 "${MUSTER_CHARTS_RAW_URL:-https://raw.githubusercontent.com/rancher/charts}/${sha}/index.yaml" 2>/dev/null \
+    | awk -v chart="$chart" -v want="$want" '
+        /^  [a-zA-Z0-9_.-]+:[ \t]*$/ { c = $1; sub(/:$/, "", c); next }
+        c == chart && /^    version:/ {
+          v = $2; gsub(/["\047\r]/, "", v)
+          if (v == want) found = 1
+        }
+        END { exit(found ? 0 : 1) }'
+}
+
+# assets_select_seed <image_ref> <line> <branch> <turtles> - "<tag> <commit>" of
+# the newest v<line>-<time>-dev tag whose charts commit sits on <branch> and whose
+# index.yaml lists rancher-turtles at exactly <turtles>, on stdout. Returns 1,
+# printing nothing, when none qualifies, the registry cannot be read, or the scan
+# limit (MUSTER_ASSETS_SCAN_MAX, default 40 tags) is reached first.
+assets_select_seed() {
+  local ref="${1:?image required}" line="${2:?line required}" branch="${3:?branch required}" want="${4:?turtles version required}"
+  local max="${MUSTER_ASSETS_SCAN_MAX:-40}" tags tag labels commit lbranch n=0 rejected=" "
+  tags="$(assets_tags "$ref" \
+    | grep -E -- "^v${line//./[.]}-[0-9]{8}T[0-9]{4}Z-dev\$" \
+    | sort -r || true)"
+  [ -n "$tags" ] || return 1
+  while IFS= read -r tag; do
+    n=$((n + 1))
+    [ "$n" -le "$max" ] || return 1
+    labels="$(assets_tag_labels "$ref" "$tag")"
+    commit="${labels%%|*}"
+    lbranch="${labels#*|}"
+    if [ -z "$commit" ]; then
+      log_info "assets: ${tag} has no charts commit label; skipping"
+      continue
+    fi
+    if [ -n "$lbranch" ] && [ "$lbranch" != "$branch" ]; then
+      log_info "assets: ${tag} is built from ${lbranch}, not ${branch}; skipping"
+      continue
+    fi
+    case "$rejected" in *" ${commit} "*) continue ;; esac
+    if charts_index_lists "$commit" rancher-turtles "$want"; then
+      printf '%s %s' "$tag" "$commit"
+      return 0
+    fi
+    rejected="${rejected}${commit} "
+    log_info "assets: ${tag} (${commit:0:10}) does not list rancher-turtles ${want}; skipping"
+  done < <(printf '%s\n' "$tags")
+  return 1
+}
+
+# helm_resolve_assets - decide the assetsImage.tag a head install carries.
+# Sets RANCHER_ASSETS_TAG, RANCHER_ASSETS_REPO, RANCHER_ASSETS_COMMIT and
+# RANCHER_ASSETS_BRANCH. Only a rolling head build is touched; a release or GA
+# install, and a chart without assetsImage, keep the chart's pin. `--assets-tag
+# none` keeps the chart's pin on request, and an explicit tag bypasses the
+# selection. For a head build that is neither, a seed that cannot be verified
+# stops the run.
+helm_resolve_assets() {
+  RANCHER_ASSETS_TAG=""
+  RANCHER_ASSETS_REPO=""
+  RANCHER_ASSETS_COMMIT=""
+  RANCHER_ASSETS_BRANCH=""
+  export RANCHER_ASSETS_TAG RANCHER_ASSETS_REPO RANCHER_ASSETS_COMMIT RANCHER_ASSETS_BRANCH
+  is_head_tag "${RANCHER_IMAGE_TAG_RESOLVED:-}" || return 0
+  is_true "${RANCHER_IMAGE_TAG_FROM_CHART:-}" && return 0
+  case "${MUSTER_ASSETS_TAG:-}" in
+    none | off) return 0 ;;
+  esac
+
+  local repo ref line yaml turtles branch picked
+  repo="$(helm_chart_assets_repo "${RANCHER_REPO:-}" "${RANCHER_CHART_VERSION:-}" || true)"
+  if [ -z "$repo" ]; then
+    [ -n "${MUSTER_ASSETS_TAG:-}" ] \
+      && log_warn "assets: chart ${RANCHER_CHART_VERSION:-?} has no assetsImage; ignoring --assets-tag"
+    return 0
+  fi
+  RANCHER_ASSETS_REPO="$repo"
+
+  if [ -n "${MUSTER_ASSETS_TAG:-}" ]; then
+    RANCHER_ASSETS_TAG="$MUSTER_ASSETS_TAG"
+    log_warn "assets: --assets-tag ${RANCHER_ASSETS_TAG} bypasses the seed policy (charts branch, rancher-turtles version); nothing is verified"
+    return 0
+  fi
+
+  command -v skopeo >/dev/null 2>&1 \
+    || die "assets: skopeo is needed to pick a head build's system charts seed; install it, or pass --assets-tag <tag> to choose one yourself"
+  line="$(head_chart_line "$RANCHER_IMAGE_TAG_RESOLVED" "${RANCHER_CHART_VERSION:-}")"
+  [ -n "$line" ] \
+    || die "assets: cannot tell which release line ${RANCHER_IMAGE_TAG_RESOLVED} follows, so no system charts seed can be chosen; pass --assets-tag <tag> to choose one"
+  yaml="$(assets_build_yaml "$RANCHER_IMAGE_TAG_RESOLVED" "$line" || true)"
+  turtles="$(printf '%s\n' "$yaml" | build_yaml_value turtlesVersion)"
+  [ -n "$turtles" ] \
+    || die "assets: could not read turtlesVersion from the rancher build.yaml for ${RANCHER_IMAGE_TAG_RESOLVED}, so no system charts seed can be verified; pass --assets-tag <tag> to choose one"
+  branch="$(head_chart_branch "${RANCHER_IMAGE:-rancher/rancher}" "$RANCHER_IMAGE_TAG_RESOLVED" "$line" \
+    "$(printf '%s\n' "$yaml" | build_yaml_value chartDefaultBranch)")"
+
+  # A bare name is Docker Hub, which skopeo wants spelled out.
+  ref="$repo"
+  case "${ref%%/*}" in
+    *.* | *:* | localhost) ;;
+    *) ref="docker.io/${ref}" ;;
+  esac
+  log_info "assets: looking for a ${line} -dev seed from ${branch} listing rancher-turtles ${turtles}"
+  picked="$(assets_select_seed "$ref" "$line" "$branch" "$turtles" || true)"
+  [ -n "$picked" ] \
+    || die "assets: no v${line}-<time>-dev tag in ${ref} is built from ${branch} and lists rancher-turtles ${turtles}. The chart's own seed is older and would leave capi-webhook-service missing, so nothing is installed. Wait for a seed to be published, or pass --assets-tag <tag> to choose one yourself."
+  RANCHER_ASSETS_TAG="${picked%% *}"
+  RANCHER_ASSETS_COMMIT="${picked#* }"
+  RANCHER_ASSETS_BRANCH="$branch"
+  log_info "assets: ${repo}:${RANCHER_ASSETS_TAG} (${branch} ${RANCHER_ASSETS_COMMIT:0:10}, rancher-turtles ${turtles})"
+}
+
+# helm_assets_ensure - helm_resolve_assets, run once per resolved build. Plan,
+# mirror and install all call this, so they read one RANCHER_ASSETS_TAG instead of
+# each asking the registry (a -dev tag can be published between two asks). The
+# decision is remembered against the inputs it depends on and recomputed when any
+# of them changes.
+helm_assets_ensure() {
+  local key="${RANCHER_REPO:-}|${RANCHER_CHART_VERSION:-}|${RANCHER_IMAGE_TAG_RESOLVED:-}|${RANCHER_IMAGE_TAG_FROM_CHART:-}|${MUSTER_ASSETS_TAG:-}"
+  if [ "${_RANCHER_ASSETS_KEY+set}" = set ] && [ "$_RANCHER_ASSETS_KEY" = "$key" ]; then
+    return 0
+  fi
+  helm_resolve_assets
+  _RANCHER_ASSETS_KEY="$key"
+}
+
+# helm_assets_set_args - fill RANCHER_ASSETS_SET_ARGS with the helm flags that
+# carry the resolved assets image: tag and repository together, so the render
+# the mirror takes and the install it feeds name the same image. Empty when no
+# override was resolved. The repository is the chart's own declared one, so
+# setting it never moves the image to a different repository.
+helm_assets_set_args() {
+  RANCHER_ASSETS_SET_ARGS=()
+  [ -n "${RANCHER_ASSETS_TAG:-}" ] && [ -n "${RANCHER_ASSETS_REPO:-}" ] || return 0
+  RANCHER_ASSETS_SET_ARGS=(
+    --set-string "assetsImage.repository=${RANCHER_ASSETS_REPO}"
+    --set-string "assetsImage.tag=${RANCHER_ASSETS_TAG}"
+  )
+}
+
 # helm_install_rancher <kubeconfig> <hostname> - install cert-manager and
 # Rancher. Assumes helm_resolve_version has run (RANCHER_* exported and the
 # Rancher chart repo added).
@@ -1954,6 +2234,9 @@ helm_install_rancher() {
       )
     fi
   fi
+  helm_assets_ensure
+  helm_assets_set_args
+  args+=(${RANCHER_ASSETS_SET_ARGS[@]+"${RANCHER_ASSETS_SET_ARGS[@]}"})
   helm --kubeconfig "$kc" "${args[@]}"
 
   if [ -n "${DASHBOARD_DIST:-}" ]; then

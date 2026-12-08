@@ -66,6 +66,7 @@ K3D_SERVERS="1"
 EXTERNAL="false"
 
 # EXTERNAL_HOSTNAME: bring-your-own public host; skips the auto quick tunnel.
+# --external-hostname <host> sets this and implies EXTERNAL=true.
 EXTERNAL_HOSTNAME=""
 
 # --- existing provider -------------------------------------------------------

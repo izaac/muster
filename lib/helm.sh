@@ -1608,6 +1608,54 @@ helm_resolve_ga() {
   helm_check_chart_line
 }
 
+# helm_chart_server_image <repo> <chart_version> - the server image the chart
+# renders (repository:tag), on stdout, or nothing when it cannot be told. Only a
+# reference that names its own registry counts: an older chart renders a bare
+# rancher/rancher whatever channel it came from, which says nothing the channel
+# table does not. Best effort, so a chart that will not render falls back to it.
+helm_chart_server_image() {
+  local repo="${1:?repo required}" ver="${2:?chart version required}" img
+  command -v helm >/dev/null 2>&1 || return 0
+  img="$(helm template rancher "${repo}/rancher" --devel --version "$ver" 2>/dev/null \
+    | awk '
+        # Each YAML list item is a block with its own name and image, so the
+        # container called rancher is found whichever key comes first. Blocks
+        # nest by dash indent: only keys at dash+2 belong to a block, and a
+        # block closes when a line returns to its dash indent or shallower.
+        function key(s, v) {
+          if (s ~ /^name:/) { v = s; sub(/^name:[ \t]*/, "", v); gsub(/["\047 \t\r]/, "", v); nm[n] = v }
+          else if (s ~ /^image:/) { v = s; sub(/^image:[ \t]*/, "", v); gsub(/["\047 \t\r]/, "", v); im[n] = v }
+        }
+        function pop(lim) {
+          while (n > 0 && dash[n] >= lim) {
+            if (nm[n] == "rancher" && im[n] != "") { print im[n]; done = 1; exit }
+            nm[n] = ""; im[n] = ""; n--
+          }
+        }
+        /^[[:space:]]*$/ { next }
+        /^---/ { pop(0); next }
+        {
+          ind = match($0, /[^ ]/) - 1
+          line = substr($0, ind + 1)
+          pop(ind)
+          if (line ~ /^- /) {
+            n++; dash[n] = ind; nm[n] = ""; im[n] = ""
+            line = substr(line, 3); sub(/^[ \t]+/, "", line)
+            key(line)
+          } else if (n > 0 && ind == dash[n] + 2) {
+            key(line)
+          }
+        }
+        END { if (!done) pop(0) }
+      ')" || return 0
+  case "$img" in
+    *:*) ;;
+    *) return 0 ;;
+  esac
+  [ "$(image_registry_host "${img%:*}")" = docker.io ] && return 0
+  printf '%s' "$img"
+}
+
 # helm_resolve_version - orchestrate the impure resolution against a live helm.
 # Validates RANCHER_REPO, adds/updates the repo, runs the search, and exports:
 #   RANCHER_CHART_URL RANCHER_IMAGE RANCHER_CHART_VERSION RANCHER_IMAGE_TAG_RESOLVED
@@ -1678,6 +1726,17 @@ helm_resolve_version() {
   fi
 
   RANCHER_IMAGE_TAG_RESOLVED="$(resolve_image_tag "$RANCHER_IMAGE" "$RANCHER_CHART_VERSION" "$tag")"
+  # A channel that pins an image takes the repository and tag the chart renders
+  # for its server, since a chart may rename the repository (rancher-server)
+  # while the table above still says rancher/rancher.
+  if [ -n "$RANCHER_IMAGE" ] && [ -z "${RANCHER_IMAGE_TAG_OVERRIDE:-}" ]; then
+    local chart_img
+    chart_img="$(helm_chart_server_image "$repo" "$RANCHER_CHART_VERSION" || true)"
+    if [ -n "$chart_img" ]; then
+      RANCHER_IMAGE="${chart_img%:*}"
+      RANCHER_IMAGE_TAG_RESOLVED="${chart_img##*:}"
+    fi
+  fi
   # A branch head ships no chart of its own, so testing one means running it
   # against the newest chart of the line it came from. That pairing cannot be
   # derived, since the two do not share a version, so it is stated instead.

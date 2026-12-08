@@ -506,6 +506,72 @@ setup() {
   [ "$(image_registry_host my.reg:5000/rancher/rancher)" = "my.reg:5000" ]
 }
 
+@test "helm_chart_server_image reads image before name, double quoted" {
+  helm() {
+    cat <<'EOF'
+---
+spec:
+  template:
+    spec:
+      containers:
+      - image: "stgregistry.suse.com/rancher/rancher-server:v2.16.0-head"
+        name: rancher
+        ports:
+        - containerPort: 80
+EOF
+  }
+  run helm_chart_server_image rancher-latest 2.16.0-head
+  [ "$status" -eq 0 ]
+  [ "$output" = "stgregistry.suse.com/rancher/rancher-server:v2.16.0-head" ]
+}
+
+@test "helm_chart_server_image reads name before image, single quoted" {
+  helm() {
+    cat <<'EOF'
+---
+spec:
+  template:
+    spec:
+      containers:
+        - name: rancher
+          ports:
+            - name: http
+              containerPort: 80
+          image: 'stgregistry.suse.com/rancher/rancher-server:v2.16.0-head'
+        - name: sidecar
+          image: other/sidecar:1
+EOF
+  }
+  run helm_chart_server_image rancher-latest 2.16.0-head
+  [ "$status" -eq 0 ]
+  [ "$output" = "stgregistry.suse.com/rancher/rancher-server:v2.16.0-head" ]
+}
+
+@test "helm_chart_server_image ignores a sibling container image" {
+  helm() {
+    cat <<'EOF'
+---
+spec:
+  containers:
+  - name: sidecar
+    image: stgregistry.suse.com/other/sidecar:1
+  - name: rancher
+    image: stgregistry.suse.com/rancher/rancher-server:v2.16.0-head
+EOF
+  }
+  run helm_chart_server_image rancher-latest 2.16.0-head
+  [ "$output" = "stgregistry.suse.com/rancher/rancher-server:v2.16.0-head" ]
+}
+
+@test "helm_chart_server_image yields nothing for a Docker Hub image or a failed render" {
+  helm() { printf '%s\n' '- name: rancher' '  image: rancher/rancher:v2.16.0'; }
+  run helm_chart_server_image rancher-latest 2.16.0
+  [ -z "$output" ]
+  helm() { return 1; }
+  run helm_chart_server_image rancher-latest 2.16.0
+  [ -z "$output" ]
+}
+
 @test "image_repo_path strips the registry host" {
   [ "$(image_repo_path stgregistry.suse.com/rancher/rancher)" = "rancher/rancher" ]
   [ "$(image_repo_path my.reg:5000/a/b/c)" = "a/b/c" ]

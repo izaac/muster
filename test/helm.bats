@@ -618,8 +618,9 @@ EOF
 }
 
 # --- agentTLSMode ------------------------------------------------------------
-# Rancher must never serve in strict mode behind a tunnel whose certificate it
-# did not issue, so the chart value is set at install rather than patched after.
+# agentTLSMode makes the chart pin CATTLE_AGENT_TLS_MODE as an env var, which
+# Rancher treats as read only, so agent-tls-mode is only ever set through the
+# setting object (external_apply) and never through helm.
 
 _helm_args_for_external() {
   require_cmd() { :; }
@@ -641,9 +642,10 @@ _helm_args_for_external() {
     helm_install_rancher /tmp/kc rancher.example.com 2>/dev/null
 }
 
-@test "external mode sets agentTLSMode=system-store at install" {
+@test "external mode does not pin agent TLS mode through helm or env" {
   run _helm_args_for_external true
-  [[ "$output" == *"agentTLSMode=system-store"* ]]
+  [[ "$output" != *"agentTLSMode"* ]]
+  [[ "$output" != *"CATTLE_AGENT_TLS_MODE"* ]]
 }
 
 @test "internal mode leaves agentTLSMode at the chart default" {

@@ -2190,14 +2190,6 @@ helm_install_rancher() {
   if ! is_true "${RANCHER_IMAGE_TAG_FROM_CHART:-}"; then
     args+=(--set "rancherImageTag=${tag}")
   fi
-  # External mode publishes Rancher behind a tunnel whose certificate Rancher
-  # did not issue, so agents must validate against the system trust store. The
-  # chart value is set here rather than patched afterwards: patching leaves a
-  # window where Rancher is already serving in strict mode, and anything that
-  # registers in that window is set up against the wrong expectation.
-  if is_true "${EXTERNAL:-}"; then
-    args+=(--set "agentTLSMode=system-store")
-  fi
   # Airgap: Rancher rewrites its system images to the private registry, and
   # publishes that choice as the system-default-registry setting. Components
   # that build an image reference themselves read that setting, so it has to be

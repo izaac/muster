@@ -155,7 +155,8 @@ mirror_cert_manager_images() {
   helm repo add jetstack https://charts.jetstack.io --force-update >/dev/null 2>&1 || return 0
   helm repo update jetstack >/dev/null 2>&1 || true
   helm template cert-manager jetstack/cert-manager --version "$ver" \
-    --set installCRDs=true 2>/dev/null \
+    --kube-version "${MUSTER_HELM_KUBE_VERSION:-1.35.2}" \
+    --set installCRDs=true \
     | grep -oE 'image: *"?[^"]*' | sed 's/image: *"*//' | sort -u
 }
 
@@ -182,7 +183,9 @@ mirror_chart_images() {
   # the chart's own pin while the server asks for the resolved dev tag.
   helm_assets_ensure
   helm_assets_set_args
-  helm template rancher "${repo}/rancher" --version "$ver" ${RANCHER_ASSETS_SET_ARGS[@]+"${RANCHER_ASSETS_SET_ARGS[@]}"} 2>/dev/null \
+  helm template rancher "${repo}/rancher" --version "$ver" \
+    --kube-version "${MUSTER_HELM_KUBE_VERSION:-1.35.2}" \
+    ${RANCHER_ASSETS_SET_ARGS[@]+"${RANCHER_ASSETS_SET_ARGS[@]}"} \
     | grep -oE 'image: *"?[^"]+' | sed 's/image: *"*//' | sort -u
 }
 
